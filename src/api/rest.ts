@@ -33,11 +33,28 @@ const ORDER_STATUSES = new Set(['OPEN', 'FILLED', 'CANCELLED']);
 const BOOK_SIDES = new Set(['BUY', 'SELL']);
 const TX_STATUSES = new Set(['APPLIED', 'FAILED', 'IGNORED']);
 
-/** Express 4 does not catch rejected promises — route every handler through this. */
+/**
+ * Express 5 catches rejected promises natively, but every handler still routes
+ * through this so failures land in the shared error middleware deterministically
+ * (and the Express 4 behaviour remains correct if the framework is ever swapped).
+ */
 function wrap(fn: (req: Request, res: Response) => Promise<void>) {
   return (req: Request, res: Response, next: NextFunction) => {
     fn(req, res).catch(next);
   };
+}
+
+/**
+ * Read a single `:param` path segment.
+ *
+ * Express 5's types widened route params to `string | string[]` (path-to-regexp
+ * v8 can bind repeated segments to an array). Our routes only use single
+ * segments, which are always a string at runtime — but the type must be
+ * narrowed explicitly rather than cast at every call site.
+ */
+function pathParam(req: Request, name: string): string {
+  const value = req.params[name];
+  return Array.isArray(value) ? value[0] : value;
 }
 
 function intParam(
@@ -149,7 +166,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/collections/:symbol',
     wrap(async (req, res) => {
-      const collection = await getCollection(store, req.params.symbol);
+      const collection = await getCollection(store, pathParam(req, 'symbol'));
       if (!collection) throw httpError(404, 'NOT_FOUND', 'collection not found');
       res.json({ data: collection });
     }),
@@ -158,7 +175,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/collections/:symbol/instances',
     wrap(async (req, res) => {
-      const collection = await getCollection(store, req.params.symbol);
+      const collection = await getCollection(store, pathParam(req, 'symbol'));
       if (!collection) throw httpError(404, 'NOT_FOUND', 'collection not found');
       const { limit, offset } = page(req);
       const data = await store.listInstances({ symbol: collection.symbol, limit, offset });
@@ -185,7 +202,7 @@ export function createRestRouter(deps: RestDeps): Router {
     '/instances/:id',
     wrap(async (req, res) => {
       // `:id` accepts the global reference `SYMBOL:id` (e.g. /instances/DRAGON:5).
-      const instance = await getInstance(store, req.params.id);
+      const instance = await getInstance(store, pathParam(req, 'id'));
       if (!instance) throw httpError(404, 'NOT_FOUND', 'instance not found');
       res.json({ data: instance });
     }),
@@ -195,7 +212,7 @@ export function createRestRouter(deps: RestDeps): Router {
     '/instances/:symbol/:id',
     wrap(async (req, res) => {
       // Wiki-style lookup: ids are only unique per symbol.
-      const instance = await getInstance(store, req.params.id, req.params.symbol);
+      const instance = await getInstance(store, pathParam(req, 'id'), pathParam(req, 'symbol'));
       if (!instance) throw httpError(404, 'NOT_FOUND', 'instance not found');
       res.json({ data: instance });
     }),
@@ -206,7 +223,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/accounts/:name',
     wrap(async (req, res) => {
-      const account = await getAccount(store, req.params.name);
+      const account = await getAccount(store, pathParam(req, 'name'));
       if (!account) throw httpError(404, 'NOT_FOUND', 'account not found');
       const total = await store.countInstances({ owner: account.name });
       res.json({ data: { ...account, instanceCount: total } });
@@ -217,7 +234,7 @@ export function createRestRouter(deps: RestDeps): Router {
     '/accounts/:name/instances',
     wrap(async (req, res) => {
       const { limit, offset } = page(req);
-      const owner = req.params.name;
+      const owner = pathParam(req, 'name');
       const data = await store.listInstances({ owner, limit, offset });
       const total = await store.countInstances({ owner });
       res.json({ data, meta: { limit, offset, total } });
@@ -248,7 +265,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/orders/:id',
     wrap(async (req, res) => {
-      const order = await getOrder(store, req.params.id);
+      const order = await getOrder(store, pathParam(req, 'id'));
       if (!order) throw httpError(404, 'NOT_FOUND', 'order not found');
       res.json({ data: order });
     }),
@@ -275,7 +292,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/market/orders/:id',
     wrap(async (req, res) => {
-      const order = await getBookOrder(store, req.params.id);
+      const order = await getBookOrder(store, pathParam(req, 'id'));
       if (!order) throw httpError(404, 'NOT_FOUND', 'market order not found');
       res.json({ data: order });
     }),
@@ -332,7 +349,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/tokens/:symbol',
     wrap(async (req, res) => {
-      const token = await getToken(store, req.params.symbol);
+      const token = await getToken(store, pathParam(req, 'symbol'));
       if (!token) throw httpError(404, 'NOT_FOUND', 'token not found');
       res.json({ data: { ...token, icon: tokenIcon(token.metadata) } });
     }),
@@ -409,7 +426,7 @@ export function createRestRouter(deps: RestDeps): Router {
   router.get(
     '/blocks/:height',
     wrap(async (req, res) => {
-      const height = Number.parseInt(req.params.height, 10);
+      const height = Number.parseInt(pathParam(req, 'height'), 10);
       if (!Number.isInteger(height) || height < 0) {
         throw httpError(400, 'BAD_REQUEST', 'height must be a non-negative integer');
       }

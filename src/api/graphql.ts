@@ -837,7 +837,7 @@ function toHeaderMap(req: Request): HeaderMap {
 /**
  * Minimal express adapter around `executeHTTPGraphQLRequest`.
  *
- * Apollo Server 5 ships no express integration (the v4 `express4` entrypoint was
+ * Apollo Server 5+ ships no express integration (the v4 `express4` entrypoint was
  * removed), so we bridge the supported low-level HTTP API ourselves: parse once, forward
  * headers/query/body, then stream the response back verbatim.
  */

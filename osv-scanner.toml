@@ -39,13 +39,7 @@ reason = "accepted on the production ops signing path (scripts/ + watcher image 
 # [Removed 2026-10-26: OSV reports this ignore unused — the js-yaml@3 chain no
 # longer matches the lockfile. Re-add if the advisory starts matching again.]
 
-# jest -> jest-config -> deepmerge@4.3.1 (test tooling; sole parent verified via
-# `npm ls deepmerge`). The advisory hits jest's config-normalisation merge; this
-# repo's jest config is developer-authored source (jest.config.cjs), never
-# attacker-controlled input. Not shipped: the runtime image runs
-# `npm prune --omit=dev` before copying node_modules (Dockerfile). No fix exists
-# (deepmerge 4.3.1 is the latest release; GHSA lists no patched version).
-# Re-open when: deepmerge ships a fixed release or jest drops the dependency.
-[[IgnoredVulns]]
-id = "GHSA-gcqx-w48m-w2h4"
-reason = "dev-only test tooling (jest -> jest-config), jest config is developer-authored source not attacker input, pruned from the runtime image (Dockerfile npm prune --omit=dev), no upstream fix exists (deepmerge 4.3.1 is latest) - revisit when a fixed deepmerge ships or jest drops it"
+# [Removed 2026-11-28: GHSA-gcqx-w48m-w2h4 was WITHDRAWN upstream on 2026-11-16
+# (osv.dev no longer serves it, so OSV-Scanner reports this ignore unused).
+# Re-add only if the advisory is ever reinstated.]
+
