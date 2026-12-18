@@ -1,309 +1,201 @@
-# Running your own node
+# Run a node in 5 steps
 
 Anyone can run an SCE engine against Steem and independently arrive at the **same
 state** — the engine is a deterministic function of the chain, and the API lets you
-prove your result matches everyone else's. This guide takes you from zero to a
-verified node.
+prove your result matches everyone else's. No permission, no API key: the inputs are
+public RPC endpoints and a database.
 
-Related: [SECURITY.md](SECURITY.md) (threat model), [TESTNET.md](TESTNET.md)
-(run an isolated testnet), [DEPLOYMENT.md](DEPLOYMENT.md) (server details),
-[README](../README.md) (architecture).
+Related: [SECURITY.md](SECURITY.md) (threat model) · [TESTNET.md](TESTNET.md) ·
+[PLAN.md](PLAN.md) (security & network plan) · [README](../README.md) (architecture).
 
-## What you get
+## Prerequisites
 
-* a full copy of SCE state (NFT collections/instances, fungible tokens, balances,
-  marketplace orders, fee params) in **your** PostgreSQL;
-* REST + GraphQL + WebSocket endpoints you control;
-* cryptographic (SHA-256) proof your state matches the network — no trust required.
+* Node.js ≥ 24 + npm — **or** Docker Engine + Compose v2
+* PostgreSQL 16 — **or** use `docker-compose.local-db.yml` (bundles one, loopback only)
+* Outbound HTTPS to Steem RPC endpoints; inbound only if you serve the API
 
-You never need anyone's permission or API key: the only inputs are public Steem RPC
-endpoints and a database.
-
-## 1. Prerequisites
-
-* Node.js ≥ 24 and npm (or Docker — all compose variants are provided). The
-  `engines` field enforces ≥24 (isolated-vm 7's floor), so npm refuses older runtimes
-* PostgreSQL 16 (or use `docker-compose.local-db.yml`, which bundles one — it
-  publishes PostgreSQL on loopback only, see DEPLOYMENT.md)
-* Outbound HTTPS to your Steem RPC endpoints; inbound only if you want to serve the API
-
-## 2. Install
+## Step 1 — Get the code
 
 ```bash
 git clone https://github.com/faisalamin9696/smart-contract-engine.git
 cd smart-contract-engine
-npm ci
-cp .env.example .env       # then edit — at minimum DATABASE_URL and STEEM_RPC_ENDPOINTS
-npx prisma generate
-npx prisma migrate deploy  # applies prisma/migrations
-npm run build
-npm start                  # node dist/src/index.js
+npm ci                # Docker users: skip — the image builds its own deps (never copy node_modules)
 ```
 
-> The repository is public — clone freely. Nothing else about running a node requires
-> approval: RPC endpoints are public, and state agreement is proven by the checksum,
-> not by an authority.
+## Step 2 — Configure
 
-Docker users: see the compose variants in the README (the image entrypoint runs
-`prisma migrate deploy` for you, so no deploy tool can skip migrations).
+```bash
+cp .env.example .env
+```
 
-## 3. Configuration that matters for node operators
+At minimum set `DATABASE_URL`; everything else has a safe default (`.env` is
+git-ignored and excluded from the image — only `DATABASE_URL` is injected into
+containers via Compose interpolation). The knobs that matter most:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `STEEM_RPC_ENDPOINTS` | four public endpoints | comma-separated. **Use ≥ 2, ideally 3+, independent endpoints** — that is what powers quorum verification and load division. Best: your own full node (`http://<your-node>:8090`) plus two public ones. |
-| `STEEM_RPC_STRATEGY` | `rotate` | `rotate` divides load round-robin across healthy endpoints; `sticky` pins each request to the last endpoint that answered. Failover (cooldown + backoff) applies either way. |
-| `STEEM_RPC_SCHEDULE` | *(unset)* | pin all load to one endpoint during a UTC window — e.g. `00:00-06:00=https://api.steemit.com` puts the quiet-hours load on that node; failover still applies inside the window. |
-| `DATABASE_URL` | — | your PostgreSQL. `STORAGE=postgres` refuses to start without it (no silent in-memory mode). Append `?connection_limit=N` to size the Prisma pool (default ≈ CPU cores×2+1) under heavy API traffic. |
-| `SCE_OP_ID` | `sce-mainnet1` | mainnet operation id. Different id ⇒ an isolated network of your own (testnet-style — see [TESTNET.md](TESTNET.md)). |
-| `START_BLOCK_HEIGHT` | *(unset ⇒ current head)* | where a fresh DB starts indexing — see §4. |
-| `QUORUM_VERIFY_DEPTH` | `50` | head-window size for cross-endpoint block verification (0 = off). |
-| `RATE_LIMIT_RPM` | `600` | per-IP HTTP budget (`/health` exempt; 0 = off). |
-| `TRUST_PROXY_HOPS` | `1` | proxy hops in front of the API (see SECURITY.md). |
-| `WS_MAX_CLIENTS` | `500` | simultaneous WebSocket cap. |
-| `UNDO_BUFFER_DEPTH` | `30` | micro-fork rollback capacity. |
-| `SANDBOX_PROVIDER` | `auto` | pin `isolated-vm` in production to guarantee the hardened isolate. |
+| `DATABASE_URL` | — | your PostgreSQL; `STORAGE=postgres` refuses to start without it. Append `?connection_limit=N` to size the pool (≈ CPU cores×2+1). |
+| `STEEM_RPC_ENDPOINTS` | 4 public endpoints | comma-separated; **≥ 2 (ideally 3+) independent** powers quorum + failover. Best: your own Steem node + public fallbacks. |
+| `STEEM_RPC_STRATEGY` | `rotate` | `rotate` = round-robin load division; `sticky` = pin to last healthy endpoint. |
+| `STEEM_RPC_SCHEDULE` | *(unset)* | pin load to one endpoint in a UTC window: `00:00-06:00=<url>` (failover still applies inside it). |
+| `START_BLOCK_HEIGHT` | *(unset ⇒ current head)* | where a **fresh** DB starts indexing — see Step 3. |
+| `SCE_OP_ID` | `sce-mainnet1` | mainnet namespace; `sce-testnet1` = isolated testnet. |
+| `QUORUM_VERIFY_DEPTH` | `50` | head-window cross-checked against a second endpoint (0 = off). |
+| `TRUST_PROXY_HOPS` | `1` | proxy hops in front of the API — match yours **exactly**, or `0` if directly exposed (never “trust all”). |
+| `SANDBOX_PROVIDER` | `auto` | pin `isolated-vm` in production (production refuses to boot on anything else). |
 
-Full list: README → Configuration; every knob is also in `.env.example`.
+Full list: README → Configuration.
 
-### Minimal verification-node profile (a witness node)
+## Step 3 — Get state (pick one)
 
-A node that exists only to independently verify the ledger needs no keys and can
-run lean:
+| | Path | When |
+| --- | --- | --- |
+| **A. Snapshot** (recommended) | restore a published `pg_dump`, engine resumes at its cursor | second node, DR restore, anything past early history |
+| **B. Replay** | `START_BLOCK_HEIGHT=110282600` (genesis ops live at …608/611/614; earlier heights are empty for `sce-mainnet1`) | zero-trust start — recompute everything yourself |
+| **C. Head start** | leave `START_BLOCK_HEIGHT` unset | empty state from now; history before your start is not retroactively visible |
 
-* engine + PostgreSQL only — skip `docker-compose.watcher.yml` entirely: the
-  watcher holds bridge WIFs and a verification node never needs them;
-* keep `REST_ENABLED=true` — it also serves `/health` and `/api/v1/status`,
-  which the compose healthcheck and §6 depend on; set `GRAPHQL_ENABLED=false`
-  if you do not use GraphQL;
-* the WebSocket server always listens on `WS_PORT` and cannot be disabled by
-  configuration — firewall the port if you serve no subscribers;
-* run without a reverse proxy: `TRUST_PROXY_HOPS=0` (see [SECURITY.md](SECURITY.md));
-* point `STEEM_RPC_ENDPOINTS` at your own Steem node plus a public fallback and
-  you depend on nothing of ours except the chain itself.
-
-## 4. Sync semantics (read this before your first boot)
-
-* **Fresh node, `START_BLOCK_HEIGHT` unset:** indexing starts at the **current head**.
-  Fast to get an API online, but your state starts empty from that moment — history
-  before your start is not retroactively visible.
-* **To reproduce the canonical mainnet state:** start at or just before the first
-  `sce-mainnet1` operation:
-
-  ```bash
-  # genesis ops live at heights 110282608/110282611/110282614
-  START_BLOCK_HEIGHT=110282600
-  ```
-
-  Everything before that contains no operations for this op id (legacy ids are
-  ignored), so scanning from there yields byte-identical state. Scanning from `0` works
-  too — just slower.
-* **Never broadcast genesis/fee ops "because your node is new"** — state comes from
-  the chain, not from local re-broadcasts. If your DB already has the ops, re-issuing
-  them only creates failed transactions.
-* Cursor vs head: watch `GET /health` (`cursorHeight` catching up to `headHeight`).
-  During catch-up the engine polls as fast as RPC allows; at head it settles to ~3s.
-
-## 5. Start from a shared snapshot (fast start, optional)
-
-Instead of replaying chain history (§4), you can restore a `pg_dump` of an
-already-synced node and continue from its cursor — a quick way to stand up a
-second node, and the supported way to distribute the ledger as history grows.
-
-**Publisher** (someone with DB access; on this deployment Postgres runs as an
-internal container — the `docker ps` below finds its name):
+**A — restore a snapshot** (verify before you trust it — a dump is a *trust
+transfer* until checked):
 
 ```bash
-# find the container:  docker ps --format '{{.Names}}' | grep -i postg
-docker exec <postgres-container> pg_dump -U <user> -d <db> -Fc > sce-snapshot.dump
-sha256sum sce-snapshot.dump      # publish this digest next to the file
-```
-
-* one `pg_dump` is a single MVCC snapshot — state and cursor are mutually
-  consistent (the cursor height is the height of every row in the file);
-* it contains only public, chain-derived data: roles and passwords are **not**
-  included (no `--globals`), so the file is safe to share;
-* ship the file's sha256 and the cursor height (`GET /api/v1/status` at dump
-  time) together with it — and keep one copy off-box; the same command doubles
-  as your disaster-recovery backup.
-
-**Receiver:**
-
-```bash
-sha256sum sce-snapshot.dump                 # must equal the published digest
+sha256sum sce-snapshot.dump           # must equal the published digest
 pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" sce-snapshot.dump
-# plain-SQL dump instead: psql "$DATABASE_URL" -f sce-snapshot.sql
 
-# start the engine with START_BLOCK_HEIGHT **unset** — it resumes at the
-# dump's cursor automatically; the dump carries _prisma_migrations, so
-# `prisma migrate deploy` is a no-op until the next release ships one.
+# Prove the restored state before trusting it: freeze the cursor at the dump
+# height by booting with an unreachable endpoint, compare, then go live.
+STEEM_RPC_ENDPOINTS=http://127.0.0.1:1 npm start &   # API up, cursor can't advance
+curl localhost:4000/api/v1/state-checksum             # must equal the manifest's
+                                                      # checksum at the dump height
+kill %1
+# restore the real STEEM_RPC_ENDPOINTS and start normally — the engine resumes
+# at the dump's cursor and catches up
 ```
 
-**Verification matters more with snapshots.** A restored dump is a *trust
-transfer* until you prove it: run §6 against a reference node once both are at
-the same height. If you want zero trust from the start, use the replay path in
-§4 instead — it just costs more time as history grows.
+The P1 pipeline scripts wrap this flow end-to-end (see their headers for flags):
+`scripts/snapshot-create.cjs` (state-bound dump + manifest in one step — it
+refuses to produce a snapshot if the cursor moves during the dump, never
+overwrites an existing manifest without `--force`, and `--dump-file` mode
+requires `--dump-height <n>` so a stale dump can never be re-manifested at the
+live height) and `scripts/snapshot-verify.cjs` (`--api` performs the equal-height
+state check above; exit code 0 only when every check passes).
 
-Not recommended: **live logical replication** of the publisher's Postgres. It
-requires exposing the database beyond the internal network, and your engine
-writes to the same rows, which breaks the replication stream. Snapshots are the
-distribution mechanism this project supports.
+The dump is one MVCC snapshot (state and cursor mutually consistent), carries
+`_prisma_migrations` (so `migrate deploy` is a no-op), and contains only public
+chain-derived data — no roles/passwords, safe to share. Publishing one
+(`docker exec <pg> pg_dump -U <user> -d <db> -Fc > sce-snapshot.dump` +
+`GET /api/v1/status` for the height) doubles as your backup — keep a copy
+**off-box**. *Not recommended:* live logical replication (needs the DB exposed,
+and the engine writes the same rows).
 
-## 6. Verify your node (the important part)
+> **Never broadcast genesis/fee ops “because your node is new”** — state comes
+> from the chain; re-issuing known ops only creates failed transactions.
+
+## Step 4 — Start
 
 ```bash
-# 1) alive and progressing
-curl https://your-host/health
+# bare metal
+npx prisma generate && npx prisma migrate deploy && npm run build && npm start
 
-# 2) op id (namespace: sce-mainnet1 / sce-testnet1) + ingest stats
-#    (blocksApplied, reorgs, sandbox provider in use)
-curl https://your-host/api/v1/status
+# Docker — database already reachable (default bridge / host DNS)
+docker compose up -d --build
 
-# 3) state fingerprint — must match a reference node AT THE SAME HEIGHT
-curl https://your-host/api/v1/state-checksum
+# database lives on another Docker network (find it: docker inspect <db-container>
+# --format '{{json .NetworkSettings.Networks}}')
+DB_NETWORK=<network> docker compose -f docker-compose.yml -f docker-compose.dbnet.yml up -d --build
+
+# no database yet — bundled PostgreSQL (published on loopback only)
+docker compose -f docker-compose.yml -f docker-compose.local-db.yml up -d --build
 ```
 
-```jsonc
-{
-  "data": {
-    "height": 110284079,              // cursor height — compare only when equal
-    "storage": "postgres",
-    "entities": { "balances": "…", "collections": "…", "instances": "…",
-                  "meta": "…", "orders": "…", "param": "…", "tokens": "…" },
-    "checksum": "…"                   // equal on every honest node at this height
-  }
-}
+The image entrypoint runs `prisma migrate deploy` before the engine starts
+(retrying ~2.5 min while the DB boots), so no deploy tool can skip migrations
+(`RUN_MIGRATIONS=false` to manage them out-of-band). The entrypoint and CLI
+expect `DATABASE_URL` to be present — set it in `.env` or the compose file.
+
+**Verification-node profile** (no keys, lean): skip `docker-compose.watcher.yml`
+entirely — the watcher holds bridge WIFs and a verifier never needs them — keep
+`REST_ENABLED=true` (health/status depend on it), set `GRAPHQL_ENABLED=false` if
+unused, `TRUST_PROXY_HOPS=0` without a proxy, firewall `WS_PORT` if you serve no
+subscribers.
+
+**Never run two engines against one database** (single-writer by design —
+`pg_advisory_xact_lock` serialises them, but it is still one writer).
+
+## Step 5 — Verify
+
+```bash
+curl localhost:4000/health                 # status=ok, indexer.running=true,
+                                           # cursorHeight catching up to headHeight,
+                                           # sandbox=isolated-vm, opId=sce-mainnet1
+curl localhost:4000/api/v1/status           # namespace + ingest stats
+curl localhost:4000/api/v1/state-checksum   # compare at EQUAL heights against a
+                                           # reference node (canonical: https://sce-api.steempro.com)
 ```
 
-Procedure:
+On mismatch, compare the per-entity `entities` digests to see which table
+diverged. `state-checksum` is budgeted at 12 req/min/IP (repeat polls at the same
+height are cached) — `429` means budget, not failure. Digests come from one
+consistent snapshot (rows + cursor bound together), so they stay meaningful while
+the reference node is indexing; equal heights remain the only comparability rule.
 
-1. Pick a reference node. The canonical one is the public mainnet API,
-   `https://sce-api.steempro.com`; once a second independent operator exists,
-   cross-check against them too (two independent references beat one).
-2. If heights differ, wait for both cursors to reach the same height (re-run).
-3. Compare `checksum`. On mismatch, compare `entities` to see which table diverged,
-   then diff that table via the REST/GraphQL reads.
+WebSocket smoke test: connect to `ws://host:4001`, send
+`{"type":"subscribe","channels":["account:alice","market"]}`, expect
+`{"type":"subscribed",...}` back.
 
-The same digest is asserted across `MemoryStore` and `PrismaStateStore` in CI, so a
-Postgres-backed node and a memory-backed reference agree by contract.
+---
 
-Near the head, blocks are additionally **quorum-verified** across your endpoints
-(see SECURITY.md → "RPC trust"), so a single lying RPC cannot silently diverge your
-view while you watch.
-
-The endpoint is budgeted at **12 requests per minute per IP** (repeat polls at
-the same height are answered from an in-process cache), so a verification cron
-should poll at most a few times a minute from one address — HTTP `429` means you
-hit the shared budget, not that verification failed. Digests are computed inside
-a single consistent snapshot (cursor + rows from one committed view), so they
-stay meaningful while the reference node is actively indexing; the equal-height
-rule above remains the only thing that makes two digests comparable.
-
-## 7. Monitoring & capacity
-
-No agent needed — the engine answers its own health over HTTP. **Alert on these**
-(a 60-second cron against the endpoints below is enough):
+## Monitor (60-second cron is enough)
 
 | Signal | Where | Alert when |
 | --- | --- | --- |
-| cursor lag | `GET /health` | `headHeight - cursorHeight > 100` for several minutes (stuck ingestion) |
-| engine health | `GET /health` | HTTP `503` / `"status":"degraded"` — halted indexer or unreachable database (fields: `indexer.running`, `indexer.storeError`) |
-| ingest progress | `GET /api/v1/status` | `blocksApplied` flat while the cursor lags |
-| quorum disagreements | logs (`QUORUM_DISAGREE`) | any sustained occurrence — a lying or failing endpoint |
-| sandbox degradation | `GET /health` → `sandbox` | anything but `isolated-vm` in production |
-| RPC endpoint health | logs (cooldown notices) | every endpoint in cooldown |
-| disk | host | > 80 % used (Postgres data + WAL grow with history) |
-| rate limiting | logs / edge metrics | rising 429s — legitimate clients being cut |
-| process | host | RSS growth without bound, restart loops |
+| cursor lag | `GET /health` | `headHeight - cursorHeight > 100` for minutes |
+| engine health | `GET /health` | 503 / `degraded` (`indexer.running=false` or `storeError`) |
+| ingest progress | `GET /api/v1/status` | `blocksApplied` flat while cursor lags |
+| quorum / RPC | logs | `QUUM_DISAGREE`, or every endpoint in cooldown |
+| sandbox | `GET /health` | anything but `isolated-vm` in production |
+| disk / process | host | > 80 % used · RSS growth · restart loops |
 
 ```bash
-# health + cursor-lag probe: exits 1 when the API is down, when /health reports
-# degraded (503 — engine halted or store unreachable; -sf fails on non-2xx), or
-# when the cursor lags > 100 blocks. Fields nest under `indexer`.
 h=$(curl -sf localhost:4000/health) || exit 1
 node -e 'const i=JSON.parse(process.argv[1]).indexer;process.exit(i.headHeight-i.cursorHeight>100?1:0)' "$h"
 ```
 
-**Capacity baseline** (head-following node, honest numbers):
+**Capacity baseline:** 1–2 vCPU, 1–2 GB RAM, ~1–2 GB disk/year, ~1 RPC request/3 s
+at head. Reads scale horizontally behind a replicated DB; ingestion does not.
 
-| Resource | Small node | Notes |
-| --- | --- | --- |
-| CPU | 1–2 vCPU | isolated-vm execution + JSON parsing; catch-up replay is CPU/RPC bound |
-| RAM | 1–2 GB | Node process ~200–400 MB + Postgres shared buffers ~512 MB |
-| Disk | ~1–2 GB / year | one small row per block (journal is pruned, block/op history is kept) + WAL; snapshots (§5) compress well |
-| Network | ~1 request / 3 s at head | burst during catch-up; responses are gzip-compressed |
-| DB pool | ≈ CPU cores × 2 + 1 | raise deliberately via `?connection_limit=` when API traffic grows |
+## Day-2 operations
 
-Reads scale horizontally: the API is read-only, so read replicas behind a
-replicated database can absorb traffic. The write path (ingestion) is
-**single-writer by design** — never run two engines against one database.
+| Task | Command |
+| --- | --- |
+| Upgrade | `git pull && docker compose up -d --build` → check `/health` (`.version` bumped; `SCE_BUILD_SHA` stamps the commit) |
+| Migrations only | `docker compose exec engine npx prisma migrate deploy` (additive, auto-run at boot; reset-style migrations are announced in release notes) |
+| Logs / restart / stop | `docker compose logs -f engine` · `restart engine` · `down` |
+| Backup | `docker exec <pg> pg_dump -U <user> <db> -Fc > sce-snapshot.dump` + publish `GET /api/v1/status` height alongside — keep one copy off-box |
+| Serve publicly | reverse proxy with TLS + edge rate limits; WS needs `flush_interval -1` (Caddy: `reverse_proxy 127.0.0.1:4001 { flush_interval -1 }`). Match `TRUST_PROXY_HOPS` exactly. |
+| Run without Docker | `npm ci && npx prisma generate && npm run build && npx prisma migrate deploy && node dist/src/index.js` (pm2/systemd; same `.env`) |
 
-## 8. Upgrades
-
-```bash
-git pull
-docker compose up -d --build     # entrypoint: prisma migrate deploy, then start
-curl localhost:4000/health       # confirm cursor resumes at head
-curl localhost:4000/health | jq .version   # confirm the new build (release = bump
-                                           # package.json version; SCE_BUILD_SHA
-                                           # stamps the exact commit if set)
-```
-
-Migrations are additive and run automatically; no manual DDL. If a migration is a
-reset-style operation (like `0005_reset_legacy_state`), it will be announced in the
-release notes — read them before deploying.
-
-## 9. Serving others / contributing
-
-**Reverse proxy** — TLS, edge rate limits (they complement the built-in limiter)
-and WebSocket pass-through. Caddy example:
-
-```caddyfile
-# API (REST + GraphQL + health)
-your-api.example.com {
-	encode zstd gzip
-	reverse_proxy 127.0.0.1:4000
-}
-
-# WebSocket — flush immediately so server-sent frames are never buffered
-your-ws.example.com {
-	reverse_proxy 127.0.0.1:4001 {
-		flush_interval -1
-	}
-}
-```
-
-**Security checklist** (rationale in [SECURITY.md](SECURITY.md)):
-
-* `TRUST_PROXY_HOPS` matches your proxy count **exactly** (never “trust all” — it
-  lets clients spoof their IP past the limiter);
-* `SANDBOX_PROVIDER=isolated-vm` pinned in production;
-* ≥ 2 independent `STEEM_RPC_ENDPOINTS` — quorum verification needs disagreement
-  to be detectable;
-* Postgres reachable only from the engine’s network, strong password, rotated if
-  it ever touched git history;
-* TLS everywhere; your official hostname documented so clients can pin it;
-* `npm audit --omit=dev` reviewed before releases (known advisories are explained
-  in SECURITY.md → “Known dependency advisories”).
-
-Applications pick your endpoint by URL — there is no registration with a central
-operator; agreement is enforced by the state checksum, not by an authority.
-
-**Contributing code:** see [CONTRIBUTING.md](../CONTRIBUTING.md) — open an issue
-first for large changes, then a PR; CI runs every gate on ubuntu + Postgres 16.
-License: MIT (see `LICENSE`).
+Security checklist rationale: [SECURITY.md](SECURITY.md) — key points:
+`SANDBOX_PROVIDER=isolated-vm` pinned · ≥ 2 independent RPC endpoints · Postgres
+internal-only, strong password rotated if it ever touched git history · TLS
+everywhere · `npm audit --omit=dev` reviewed before releases.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
-| `cursorHeight` stuck | `/health` — RPC failover logs, endpoint cooldowns; `LOG_LEVEL=debug` |
-| `QUORUM_DISAGREE` in logs | two of your endpoints report different blocks — that is the safety working; fix/remove the outlier endpoint |
-| 429 responses | you or your clients exceeded `RATE_LIMIT_RPM` — raise it or put a proxy budget in front |
-| `sandbox: node-vm` in `/health` | isolated-vm failed to load (toolchain); install build deps or pin providers explicitly |
-| checksum mismatch | compare `entities` digests first; confirm both nodes are at the same `height` |
-| disk filling up | block/op history grows monotonically — watch the trend, keep WAL on the same disk sizing as data, use §5 snapshots for distribution |
-| `sorry, too many clients already` | Postgres connection slots exhausted — lower `connection_limit` in `DATABASE_URL` or raise `max_connections` |
-| upstream HTTP 429 from RPC endpoints | you are polling faster than public endpoints allow — endpoints cool down and rotate automatically; add your own node or raise `BLOCK_POLL_INTERVAL_MS` |
-| `Unique constraint failed on (height, seq)` in logs | two engine instances write one database (§7: single-writer) — stop the extra one; a single occurrence right after a rolling deploy is the known two-writer race, the loser backs off and converges |
-| `/health` returns 503 / `degraded` | `indexer.running=false` (halted, e.g. deep fork) or `indexer.storeError=true` (DB unreachable) — check logs; the compose healthcheck acts on this status code |
+| `cursorHeight` stuck | `/health` — endpoint cooldowns, RPC timeouts; `LOG_LEVEL=debug` |
+| `getaddrinfo ENOTFOUND <db-host>` | engine not on the DB's network → `docker-compose.dbnet.yml` + `DB_NETWORK`, or fix `DATABASE_URL` |
+| `password authentication failed` | credentials in `.env` (`psql "$DATABASE_URL" -c 'select 1'`) |
+| `/health` 503 / `degraded` | `indexer.running=false` (halted, e.g. deep fork) or `storeError` (DB down) — check logs |
+| `re-org deeper than the undo buffer` | raise `UNDO_BUFFER_DEPTH` (default 30) and restart — state stops, never corrupts |
+| `QUUM_DISAGREE` in logs | two endpoints report different blocks — the safety working; fix/remove the outlier |
+| checksum mismatch | equal heights first, then compare `entities` digests per table |
+| `sandbox: node-vm` in `/health` | isolated-vm failed to load — install build deps or pin providers |
+| 429 responses | you/clients exceeded `RATE_LIMIT_RPM` — raise it or budget at the proxy |
+| upstream 429 from RPC | public endpoints throttling — rotation/cooldown is automatic; add your own node |
+| `too many clients already` | Postgres slots exhausted — lower `connection_limit` or raise `max_connections` |
+| `Unique constraint failed on (height, seq)` | two engines writing one DB — stop the extra one (single occurrence after a rolling deploy is the known race; loser backs off) |
+| `port is already allocated` | another service owns 4000/4001 → set `PORT`/`WS_PORT` |
+| disk filling up | block/op history grows monotonically — trend-watch; snapshots compress well |
+
+Contributing: [CONTRIBUTING.md](../CONTRIBUTING.md) · License: MIT.

@@ -4,7 +4,7 @@
 #   The image entrypoint runs `prisma migrate deploy` before starting the engine,
 #   so there is no separate one-shot migration service to wire up.
 #   Default bridge network is used; if the DB hostname only resolves on another Docker
-#   network, add it with:   -f docker-compose.dbnet.yml   (see docs/DEPLOYMENT.md)
+#   network, add it with:   -f docker-compose.dbnet.yml   (see docs/NODE-OPERATOR.md)
 #   Spin up a local Postgres instead with:                 -f docker-compose.local-db.yml
 
 services:

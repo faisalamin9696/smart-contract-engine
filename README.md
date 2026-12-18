@@ -32,7 +32,7 @@ an off-chain state database, and exposes that state through REST, GraphQL and We
 **Guides:** [Run your own node](docs/NODE-OPERATOR.md) ·
 [Security & threat model](docs/SECURITY.md) ·
 [Testnet](docs/TESTNET.md) ·
-[Deployment](docs/DEPLOYMENT.md) ·
+[Network plan](docs/PLAN.md) ·
 [Tokens design](docs/TOKENS-DESIGN.md) · [Market design](docs/MARKET-DESIGN.md) · [Contributing](CONTRIBUTING.md) ·
 [License](LICENSE) (MIT)
 
@@ -47,7 +47,7 @@ an off-chain state database, and exposes that state through REST, GraphQL and We
 | Determinism | `bignumber.js` only — integers/decimal strings, **no floating point anywhere**, frozen BigNumber config on both host and guest, canonical JSON (`src/utils/bn.ts`, `src/utils/canonical.ts`) |
 | State integrity | sandbox returns *declarative mutations*; the host re-validates schema, entity allowlist (per contract), immutable fields, read-set integrity (unread-write / stale-read guards), supply/burn/groupBy invariants, fungible token invariants + the ledger **conservation invariant** (balance deltas must equal the supply delta per op), typed property rules and order finality (`src/vm/guard.ts`) |
 | Atomicity | one DB transaction per block: state + journal + logs + cursor commit together; advisory lock (`pg_advisory_xact_lock`) serialises block processing across replicas |
-| APIs | REST + GraphQL (Apollo Server 5) + WebSocket channels |
+| APIs | REST + GraphQL (Apollo Server 6) + WebSocket channels |
 | Tests | 220+ tests across 22 suites (deterministic execution, wiki action semantics for all contracts, the fee engine, marketplace settlement, the fungible market book, guards, journal, parser, **RPC quorum verification, state-checksum fingerprints, rate limiting**) + integration suites for micro-fork rollbacks, the API surface, and the Postgres parity suite (incl. **cross-backend checksum equality**) |
 
 ## Quick start
@@ -90,7 +90,7 @@ docker compose -f docker-compose.yml -f docker-compose.local-db.yml up -d --buil
 The image's entrypoint applies `npx prisma migrate deploy` before the engine starts
 (retrying for ~2.5 minutes while the database boots), so no deploy tool can skip
 migrations. Full server instructions (network discovery, verification, upgrades,
-troubleshooting) are in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
+troubleshooting) are in **[docs/NODE-OPERATOR.md](docs/NODE-OPERATOR.md)**.
 
 ## API
 
