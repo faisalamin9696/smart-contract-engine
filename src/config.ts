@@ -75,20 +75,30 @@ export type StorageMode = 'auto' | 'postgres' | 'memory';
 
 const STORAGE_MODES: StorageMode[] = ['auto', 'postgres', 'memory'];
 
-function int(name: string, fallback: number, min = 0): number {
-  const raw = process.env[name];
+function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 0): number {
+  const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < min) {
-    throw new Error(`Invalid integer for ${name}: ${raw}`);
+  // Whole-value parse only: `Number('12abc')` is NaN, while the old
+  // `parseInt('12abc')` silently accepted 12 (and `parseInt('12.5')` chopped
+  // the fraction) — a typo must fail loudly, not half-apply (SEC-N08).
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value < min) {
+    throw new Error(`Invalid integer for ${name}: ${raw.slice(0, 64)}`);
   }
-  return parsed;
+  return value;
 }
 
-function bool(name: string, fallback: boolean): boolean {
-  const raw = process.env[name];
+function bool(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
+  const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
-  return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
+  // Unknown spellings used to fall through to `false` — a typo in
+  // FAIL_ON_DEEP_FORK=flase silently disabled the guard (SEC-N08).
+  const value = raw.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+  if (['0', 'false', 'no', 'off'].includes(value)) return false;
+  throw new Error(
+    `Invalid boolean for ${name}: ${raw.slice(0, 64)} (expected true|false, 1|0, yes|no, on|off)`,
+  );
 }
 
 function list(env: NodeJS.ProcessEnv, name: string, fallback: string[]): string[] {
@@ -99,7 +109,32 @@ function list(env: NodeJS.ProcessEnv, name: string, fallback: string[]): string[
     .map((s) => s.trim())
     .filter(Boolean);
   if (items.length === 0) throw new Error(`${name} must contain at least one endpoint`);
-  return items;
+  // Validate every entry and drop duplicates: a list like `a,a,a` used to pass
+  // the `endpoints.length >= 2` quorum gate while being a SINGLE node — fake
+  // quorum where one peer corroborates itself (SEC-N05).
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    let url: URL;
+    try {
+      url = new URL(item);
+    } catch {
+      throw new Error(`${name} contains an invalid URL: ${item.slice(0, 120)}`);
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error(`${name} entry must be http(s): ${item.slice(0, 120)}`);
+    }
+    if (url.username !== '' || url.password !== '') {
+      // Never echo credentials back — show only where the entry pointed.
+      throw new Error(`${name} entry must not embed credentials: ${url.origin}`);
+    }
+    // Canonical key so `https://a` and `https://a/` cannot pose as two endpoints.
+    const key = url.toString().replace(/\/+$/, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 // Verified reachable 2026-11-28 (appbase JSON-RPC `call`, heads within one block of
@@ -207,7 +242,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
 
-  const pollMs = int('BLOCK_POLL_INTERVAL_MS', 3000, 1);
+  const pollMs = int(env, 'BLOCK_POLL_INTERVAL_MS', 3000, 1);
   if (pollMs < 1000) {
     // Steem produces one block every 3s; hammering public RPC endpoints is abusive.
     throw new Error('BLOCK_POLL_INTERVAL_MS must be >= 1000');
@@ -220,24 +255,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rpcStrategy: rpcStrategy(env.STEEM_RPC_STRATEGY),
     rpcSchedule: Object.freeze(rpcSchedule(rpcEndpoints, env.STEEM_RPC_SCHEDULE)),
     blockPollIntervalMs: pollMs,
-    undoBufferDepth: int('UNDO_BUFFER_DEPTH', 30, 1),
+    undoBufferDepth: int(env, 'UNDO_BUFFER_DEPTH', 30, 1),
     opId: env.SCE_OP_ID ?? 'sce-mainnet1',
-    startBlockHeight: env.START_BLOCK_HEIGHT ? int('START_BLOCK_HEIGHT', 0, 1) : null,
+    startBlockHeight: env.START_BLOCK_HEIGHT ? int(env, 'START_BLOCK_HEIGHT', 0, 1) : null,
     databaseUrl,
     storage,
-    port: int('PORT', 4000, 1),
-    wsPort: int('WS_PORT', 4001, 1),
+    port: int(env, 'PORT', 4000, 1),
+    wsPort: int(env, 'WS_PORT', 4001, 1),
     graphqlPath: env.GRAPHQL_PATH ?? '/graphql',
-    restEnabled: bool('REST_ENABLED', true),
-    graphqlEnabled: bool('GRAPHQL_ENABLED', true),
+    restEnabled: bool(env, 'REST_ENABLED', true),
+    graphqlEnabled: bool(env, 'GRAPHQL_ENABLED', true),
     sandboxProvider: provider,
-    sandboxTimeoutMs: int('SANDBOX_TIMEOUT_MS', 1000, 1),
-    sandboxMemoryLimitMb: int('SANDBOX_MEMORY_LIMIT_MB', 128, 16),
-    failOnDeepFork: bool('FAIL_ON_DEEP_FORK', true),
+    sandboxTimeoutMs: int(env, 'SANDBOX_TIMEOUT_MS', 1000, 1),
+    sandboxMemoryLimitMb: int(env, 'SANDBOX_MEMORY_LIMIT_MB', 128, 16),
+    failOnDeepFork: bool(env, 'FAIL_ON_DEEP_FORK', true),
     logLevel: level,
-    quorumVerifyDepth: int('QUORUM_VERIFY_DEPTH', 50, 0),
-    rateLimitRpm: int('RATE_LIMIT_RPM', 600, 0),
-    trustProxyHops: int('TRUST_PROXY_HOPS', 1, 0),
-    wsMaxClients: int('WS_MAX_CLIENTS', 500, 1),
+    quorumVerifyDepth: int(env, 'QUORUM_VERIFY_DEPTH', 50, 0),
+    rateLimitRpm: int(env, 'RATE_LIMIT_RPM', 600, 0),
+    trustProxyHops: int(env, 'TRUST_PROXY_HOPS', 1, 0),
+    wsMaxClients: int(env, 'WS_MAX_CLIENTS', 500, 1),
   });
 }

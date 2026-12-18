@@ -76,7 +76,7 @@ export function createJsonRpcCaller(url: string, timeoutMs: number): RpcCaller {
           signal: controller.signal,
         });
 
-        const text = await response.text();
+        const text = await readTextCapped(response, MAX_RPC_RESPONSE_BYTES);
         let payload: {
           jsonrpc?: unknown;
           result?: unknown;
@@ -91,10 +91,12 @@ export function createJsonRpcCaller(url: string, timeoutMs: number): RpcCaller {
         if (payload !== null && payload.jsonrpc === '2.0') {
           if (payload.error) {
             // FC-style error: message already carries the node's explanation.
-            throw new RpcError(
-              payload.error.message ?? `rpc error (code ${payload.error.code ?? '?'}) from ${url}`,
-              'RPC_ERROR',
-            );
+            // It is peer-controlled text that ends up in logs — truncate it.
+            const detail =
+              typeof payload.error.message === 'string' && payload.error.message !== ''
+                ? truncateForLog(payload.error.message, MAX_RPC_ERROR_CHARS)
+                : `rpc error (code ${payload.error.code ?? '?'}) from ${url}`;
+            throw new RpcError(detail, 'RPC_ERROR');
           }
           return payload.result;
         }
@@ -153,8 +155,70 @@ export interface FailoverOptions {
   now?: () => number;
 }
 
-/** A witnessed head poll older than this no longer vouches for quorum checks. */
-const QUORUM_HEAD_FRESH_MS = 15_000;
+/**
+ * Floor for how long a witnessed head poll vouches for quorum checks. The real
+ * window is computed per instance as `endpoints × timeoutMs + floor`: it must
+ * outlast the worst-case failover walk between the head poll and the quorum
+ * check (with the old fixed 15s == timeoutMs a walk that took just over one
+ * timeout made the head stale, and a stale head failed OPEN — quorum silently
+ * disengaged and the block was applied unverified; run-1 lead #7 / SEC-N01).
+ * A wider window only *widens* the verified band (older, lower head ⇒ more
+ * heights in range), which is the fail-safe direction.
+ */
+const QUORUM_HEAD_FRESH_FLOOR_MS = 15_000;
+
+/**
+ * Head admission control (SEC-N02/N03): the claimed head anchors the quorum
+ * window, so an endpoint that inflates it pushes every real height into the
+ * deep-history exemption and silently disables cross-checking. A claim must
+ * therefore be well-formed, may not grow faster than the chain physically can,
+ * and on a first observation (or an implausible jump) must be corroborated by a
+ * second endpoint — the conservative value wins.
+ */
+/** Absolute sanity bound: at ~10.5M blocks/year Steem reaches 2B in ~190 years. */
+const HEAD_MAX_HEIGHT = 2_000_000_000;
+/** Steem produces one block per 3s; growth beyond elapsed/3s + this slack is a lie. */
+const HEAD_GROWTH_SLACK_BLOCKS = 120;
+/** Two independent head claims within this many blocks corroborate each other. */
+const HEAD_AGREE_TOLERANCE_BLOCKS = 12;
+/** Hard cap on a single RPC response body (a hostile endpoint must not stream gigabytes into memory). */
+const MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024;
+/** Peer-supplied error text reaches logs verbatim — bound it so one response cannot flood them. */
+const MAX_RPC_ERROR_CHARS = 512;
+
+function truncateForLog(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max)}…(${value.length} chars)` : value;
+}
+
+/**
+ * Reads an HTTP body with a hard byte cap. A declared `Content-Length` over the
+ * cap is refused before a byte is read; a chunked/hostile stream that blows the
+ * cap mid-read aborts and cancels the connection (BAD_RESPONSE) instead of
+ * buffering the rest.
+ */
+async function readTextCapped(response: Response, cap: number): Promise<string> {
+  const declared = Number(response.headers.get('content-length') ?? 0);
+  if (Number.isFinite(declared) && declared > cap) {
+    throw new RpcError(`rpc response declares ${declared} bytes (cap ${cap})`, 'BAD_RESPONSE');
+  }
+  const body = response.body;
+  if (body === null) return '';
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > cap) throw new RpcError(`rpc response exceeds ${cap} bytes`, 'BAD_RESPONSE');
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined); // no-op once the stream completed
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 /**
  * Deterministic fingerprint of every consensus-relevant field a `get_block` response
@@ -217,6 +281,8 @@ export class FailoverRpc implements SteemRpc {
   private readonly log: Logger;
   private readonly factory: (url: string) => RpcCaller;
   private readonly quorumDepth: number;
+  /** How long a witnessed head poll vouches for the quorum window (endpoints × timeout + floor). */
+  private readonly headFreshMs: number;
   private readonly now: () => number;
   private readonly strategy: RpcStrategy;
   private readonly schedule: readonly RpcScheduleWindow[];
@@ -230,6 +296,9 @@ export class FailoverRpc implements SteemRpc {
     this.log = options.logger ?? nullLogger;
     this.factory = options.clientFactory ?? ((url) => createJsonRpcCaller(url, this.timeoutMs));
     this.quorumDepth = options.quorumDepth ?? 0;
+    // The freshness window must cover the worst-case failover walk between the
+    // head poll and the quorum check, or a slow walk used to fail OPEN (lead #7).
+    this.headFreshMs = endpoints.length * this.timeoutMs + QUORUM_HEAD_FRESH_FLOOR_MS;
     this.now = options.now ?? Date.now;
     this.strategy = options.strategy ?? 'rotate';
     this.schedule = options.schedule ?? [];
@@ -342,7 +411,8 @@ export class FailoverRpc implements SteemRpc {
 
   private markFailure(endpoint: EndpointState, err: unknown, call: string): void {
     endpoint.consecutiveFailures += 1;
-    const message = err instanceof Error ? err.message : String(err);
+    // Peer/transport-controlled text: bound it before it reaches lastError or the logs.
+    const message = truncateForLog(err instanceof Error ? err.message : String(err), MAX_RPC_ERROR_CHARS);
     endpoint.lastError = message;
     const backoff = Math.min(this.cooldownMs * 2 ** (endpoint.consecutiveFailures - 1), 5 * 60_000);
     endpoint.cooldownUntil = this.now() + backoff;
@@ -384,21 +454,153 @@ export class FailoverRpc implements SteemRpc {
       }
     }
     throw new RpcError(
-      `all RPC endpoints failed for ${api}.${method}: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      `all RPC endpoints failed for ${api}.${method}: ${truncateForLog(
+        lastError instanceof Error ? lastError.message : String(lastError),
+        MAX_RPC_ERROR_CHARS,
+      )}`,
       'RPC_UNAVAILABLE',
     );
   }
 
+  /**
+   * Head poll with failover over the whole candidate list. Validation happens
+   * AFTER the transport success is recorded but BEFORE the answer is adopted:
+   * a malformed or implausible head penalises the serving endpoint (markFailure)
+   * and the walk continues to the next candidate — previously a bad payload was
+   * thrown after markSuccess with no penalty and no failover (SEC-N03).
+   */
   async getHead(): Promise<HeadInfo> {
-    const props = await this.request<{
-      head_block_number: number;
-      time: string;
-    }>('condenser_api', 'get_dynamic_global_properties');
-    if (typeof props?.head_block_number !== 'number') {
-      throw new RpcError('malformed get_dynamic_global_properties response', 'BAD_RESPONSE');
+    const attempts = this.orderFrom(this.currentStart());
+    let lastError: unknown = null;
+    for (const endpoint of attempts) {
+      const index = this.endpoints.indexOf(endpoint);
+      try {
+        const props = (await withTimeout(
+          endpoint.client.call('condenser_api', 'get_dynamic_global_properties', undefined),
+          this.timeoutMs,
+          'condenser_api.get_dynamic_global_properties',
+        )) as { head_block_number?: unknown; time?: unknown } | null;
+        this.markSuccess(endpoint);
+        const height = this.validateHead(props);
+        const admitted = await this.admitHead(height, index);
+        this.lastHead = { height: admitted, at: this.now() };
+        return { height: admitted, timestamp: typeof props?.time === 'string' ? props.time : '' };
+      } catch (err) {
+        this.markFailure(endpoint, err, 'get_dynamic_global_properties');
+        lastError = err;
+      }
     }
-    this.lastHead = { height: props.head_block_number, at: this.now() };
-    return { height: props.head_block_number, timestamp: props.time };
+    throw new RpcError(
+      `all RPC endpoints failed for condenser_api.get_dynamic_global_properties: ${truncateForLog(
+        lastError instanceof Error ? lastError.message : String(lastError),
+        MAX_RPC_ERROR_CHARS,
+      )}`,
+      'RPC_UNAVAILABLE',
+    );
+  }
+
+  /** Shape check for a `get_dynamic_global_properties` answer (SEC-N02): a well-formed claim only. */
+  private validateHead(props: unknown): number {
+    const height = (props as { head_block_number?: unknown } | null | undefined)?.head_block_number;
+    if (typeof height !== 'number' || !Number.isInteger(height) || height < 1 || height > HEAD_MAX_HEIGHT) {
+      throw new RpcError(
+        `malformed get_dynamic_global_properties response (head_block_number=${truncateForLog(String(height), 64)})`,
+        'BAD_RESPONSE',
+      );
+    }
+    return height;
+  }
+
+  /**
+   * Admission control for a well-formed head claim (SEC-N02): the claim may not
+   * grow faster than the chain physically can since the last accepted head, and
+   * a first observation or an implausible jump needs a second endpoint's
+   * opinion — the conservative value wins, so one peer cannot inflate the head
+   * that anchors the quorum window (inflation = real heights fall into the
+   * deep-history exemption = quorum silently off). Deflated claims are always
+   * accepted: they only widen the window (fail-safe direction).
+   */
+  private async admitHead(height: number, primaryIndex: number): Promise<number> {
+    // With quorum disengaged (depth 0 or a single endpoint) the head anchors no
+    // verification window — shape validation is all that matters here.
+    if (this.quorumDepth <= 0 || this.endpoints.length < 2) return height;
+    const baseline = this.lastHead;
+    const now = this.now();
+    const growthBound = (base: { height: number; at: number }): number =>
+      base.height + this.maxHeadGrowth(now - base.at);
+    if (baseline !== null && height <= growthBound(baseline)) return height;
+
+    // First observation, or a jump beyond plausible growth: seek a second opinion.
+    const first = this.witnessOrder([primaryIndex])[0];
+    if (first === undefined) {
+      // Nobody to ask. First claim stands (single-endpoint setups cannot engage
+      // quorum anyway); an implausible jump with no corroboration is refused.
+      if (baseline === null) return height;
+      throw new RpcError(
+        `implausible head_block_number ${height} (baseline ${baseline.height}, allowed ≤ ${growthBound(baseline)}) — no second endpoint to corroborate`,
+        'BAD_RESPONSE',
+      );
+    }
+    const res = await this.callWitness<{ head_block_number?: unknown }>(
+      first,
+      'condenser_api',
+      'get_dynamic_global_properties',
+      undefined,
+      height,
+    );
+    const wh = res.ok && res.value !== null ? res.value.head_block_number : undefined;
+    const witnessHeight =
+      typeof wh === 'number' && Number.isInteger(wh) && wh >= 1 && wh <= HEAD_MAX_HEIGHT ? wh : null;
+    if (res.ok && witnessHeight === null) {
+      // Reached but answered with a malformed head: that is bad testimony, not
+      // silence — penalise it so the endpoint cannot keep "failing to testify".
+      this.markFailure(
+        this.endpoints[first],
+        new RpcError('malformed head from corroborating endpoint', 'BAD_RESPONSE'),
+        'get_dynamic_global_properties (witness)',
+      );
+    }
+
+    if (baseline === null) {
+      // First observation: the conservative (lower) claim wins. No penalty for
+      // the primary here — a merely-lagging witness makes an honest primary the
+      // "higher" claim, and rotation will re-baseline on the next honest poll.
+      return witnessHeight === null ? height : Math.min(height, witnessHeight);
+    }
+    if (witnessHeight !== null) {
+      // A second endpoint inside the growth bound corroborates the lower value…
+      if (witnessHeight <= growthBound(baseline)) {
+        if (witnessHeight < height) {
+          // The primary claimed beyond plausible growth and was corrected —
+          // its claim is suspect, rotate it out like any other bad answer.
+          this.markFailure(
+            this.endpoints[primaryIndex],
+            new RpcError(`uncorroborated head jump to ${height}`, 'BAD_RESPONSE'),
+            'get_dynamic_global_properties',
+          );
+        }
+        this.markSuccess(this.endpoints[first]);
+        return Math.min(height, witnessHeight);
+      }
+      // …or two endpoints independently agreeing on the same claim (e.g. both
+      // honest after process downtime that a stepped clock made look implausible).
+      if (Math.abs(witnessHeight - height) <= HEAD_AGREE_TOLERANCE_BLOCKS) {
+        this.markSuccess(this.endpoints[first]);
+        return height;
+      }
+    }
+    // No usable testimony for a claim nobody can justify: refuse it (the caller
+    // penalises this endpoint and moves on — fail closed, never adopt the lie).
+    throw new RpcError(
+      `implausible head_block_number ${height} (baseline ${baseline.height}, allowed ≤ ${growthBound(baseline)})`,
+      'BAD_RESPONSE',
+    );
+  }
+
+  /** Blocks the chain can produce in `elapsedMs` (1 block / 3s) plus skew slack. */
+  private maxHeadGrowth(elapsedMs: number): number {
+    const elapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+    return Math.floor(elapsed / 3_000) + HEAD_GROWTH_SLACK_BLOCKS;
   }
 
   async getBlock(height: number): Promise<RawBlock | null> {
@@ -462,7 +664,7 @@ export class FailoverRpc implements SteemRpc {
   private quorumEnabledFor(height: number): boolean {
     if (this.quorumDepth <= 0 || this.endpoints.length < 2) return false;
     const head = this.lastHead;
-    if (head === null || this.now() - head.at > QUORUM_HEAD_FRESH_MS) return false;
+    if (head === null || this.now() - head.at > this.headFreshMs) return false;
     // Deep-history sync is exempt: those heights are beyond the head window.
     return height >= head.height - this.quorumDepth;
   }
@@ -591,6 +793,13 @@ export class FailoverRpc implements SteemRpc {
    * stalls loudly instead of applying a block one endpoint may have fabricated.
    * A non-canonical primary body is penalised (BAD_RESPONSE) before verification so
    * failover advances instead of repeating an unpenalised canonicalisation throw.
+   *
+   * A witness that CANNOT testify (transport failure, still syncing, malformed
+   * body) is not corroboration: the next witness is tried, and when nobody can
+   * testify the block is refused (`QUORUM_UNVERIFIED`, SEC-N01) — inside the
+   * quorum window a block is never applied on faith. Silence never penalises a
+   * witness (callWitness already penalised transport failures; a lagging node is
+   * not lying about this height), but it also never substitutes for verification.
    */
   private async quorumVerify(height: number, primary: RawBlock, primaryIndex: number): Promise<RawBlock> {
     if (!this.quorumEnabledFor(height)) return primary;
@@ -605,36 +814,58 @@ export class FailoverRpc implements SteemRpc {
     }
     const order = this.witnessOrder([primaryIndex]);
     const first = order[0];
-    if (first === undefined) return primary;
+    if (first === undefined) {
+      // Quorum is engaged but no witness exists — vacuous verification (SEC-N01).
+      throw new RpcError(
+        `no witness available to corroborate block ${height} — refusing to apply an unverified block`,
+        'QUORUM_UNVERIFIED',
+      );
+    }
 
-    const w1 = await this.witnessVerdict(first, height);
-    if (w1 === null) return primary; // no usable testimony — primary stands (already logged)
+    let w1 = await this.witnessVerdict(first, height);
+    let used = first;
+    if (w1 === null) {
+      // First witness silent: try the next one rather than trusting the primary.
+      const alt = order[1];
+      if (alt !== undefined) {
+        w1 = await this.witnessVerdict(alt, height);
+        used = alt;
+      }
+      if (w1 === null) {
+        throw new RpcError(
+          `no witness could corroborate block ${height} — refusing to apply an unverified block`,
+          'QUORUM_UNVERIFIED',
+        );
+      }
+    }
     if (w1.fp === expected) {
-      this.markSuccess(this.endpoints[first]);
+      this.markSuccess(this.endpoints[used]);
       return primary;
     }
 
-    // Disagreement: ask a third endpoint before trusting anyone.
-    const second = order[1];
-    if (second === undefined) return this.disagree(height, primaryIndex, first);
+    // Disagreement: ask a third endpoint before trusting anyone (never re-ask
+    // the primary or either witness that already testified/stayed silent).
+    const others = this.witnessOrder([primaryIndex, used, first]);
+    const next = others[0];
+    if (next === undefined) return this.disagree(height, primaryIndex, used);
 
-    const w2 = await this.witnessVerdict(second, height);
-    if (w2 === null) return this.disagree(height, primaryIndex, first);
+    const w2 = await this.witnessVerdict(next, height);
+    if (w2 === null) return this.disagree(height, primaryIndex, used);
 
     if (w2.fp === expected) {
-      // Majority = primary + second → the first witness was the outlier.
+      // Majority = primary + next → the first testifying witness was the outlier.
       this.markFailure(
-        this.endpoints[first],
+        this.endpoints[used],
         new RpcError(`divergent view of block ${height}`, 'QUORUM_MISMATCH'),
         `get_block#${height}`,
       );
       this.log.warn('rpc endpoint served a divergent block', {
-        endpoint: this.endpoints[first].url,
+        endpoint: this.endpoints[used].url,
         height,
         expected,
         actual: w1.fp,
       });
-      this.markSuccess(this.endpoints[second]);
+      this.markSuccess(this.endpoints[next]);
       return primary;
     }
     if (w2.fp === w1.fp && w1.block !== null) {
@@ -650,10 +881,10 @@ export class FailoverRpc implements SteemRpc {
         expected,
         actual: w2.fp,
       });
-      this.markSuccess(this.endpoints[first]);
-      this.markSuccess(this.endpoints[second]);
+      this.markSuccess(this.endpoints[used]);
+      this.markSuccess(this.endpoints[next]);
       return w1.block;
     }
-    return this.disagree(height, primaryIndex, first, second);
+    return this.disagree(height, primaryIndex, used, next);
   }
 }

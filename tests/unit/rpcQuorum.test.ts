@@ -160,7 +160,7 @@ describe('FailoverRpc quorum verification', () => {
     expect(calls.b).toBe(before); // lying witness excluded from rotation
   });
 
-  it('lets the primary stand when the witness is unreachable (transport failure)', async () => {
+  it('refuses the primary when the only witness is unreachable (SEC-N01 fail closed)', async () => {
     const good = block();
     const { rpc } = rpcFor({
       a: { block: good },
@@ -168,10 +168,11 @@ describe('FailoverRpc quorum verification', () => {
     });
 
     await rpc.getHead();
-    expect(await rpc.getBlock(990)).toBe(good);
+    // Quorum is engaged and nobody can corroborate: never apply on faith.
+    await expect(rpc.getBlock(990)).rejects.toMatchObject({ code: 'QUORUM_UNVERIFIED' });
   });
 
-  it('treats a witness that is still syncing as no testimony, not a contradiction', async () => {
+  it('refuses the primary while the only witness is still syncing — no testimony, no penalty (SEC-N01)', async () => {
     const good = block();
     const { rpc } = rpcFor({
       a: { block: good },
@@ -179,7 +180,74 @@ describe('FailoverRpc quorum verification', () => {
     });
 
     await rpc.getHead();
-    expect(await rpc.getBlock(990)).toBe(good);
+    await expect(rpc.getBlock(990)).rejects.toMatchObject({ code: 'QUORUM_UNVERIFIED' });
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'b')).toMatchObject({ failures: 0 }); // lagging ≠ lying
+  });
+
+  it('falls through to the next witness when the first cannot testify (SEC-N01)', async () => {
+    const good = block();
+    const { rpc, calls } = rpcFor({
+      a: { block: good },
+      b: { blockError: new Error('ECONNRESET') },
+      c: { block: good },
+    });
+
+    await rpc.getHead();
+    const result = await rpc.getBlock(990);
+
+    expect(result).toBe(good);
+    expect(calls.c).toBe(1); // the silent first witness was skipped, not retried forever
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'b')).toMatchObject({ failures: 1 }); // transport penalty only
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'a')).toMatchObject({ failures: 0 });
+  });
+
+  it('resolves a split where the first witness was silent (primary + third witness win)', async () => {
+    const good = block();
+    const divergent = block({ block_id: 'dddddddddddddddddddddddddddddddddddddddd' });
+    const { rpc } = rpcFor({
+      a: { block: good },
+      b: { blockError: new Error('ECONNRESET') },
+      c: { block: divergent },
+      d: { block: good },
+    });
+
+    await rpc.getHead();
+    const result = await rpc.getBlock(990);
+
+    expect(result).toBe(good);
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'c')).toMatchObject({ failures: 1, coolingDown: true });
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'a')).toMatchObject({ failures: 0 });
+  });
+
+  it('takes the witness majority when the primary lied and the first witness was silent', async () => {
+    const good = block();
+    const fake = block({ block_id: 'ffffffffffffffffffffffffffffffffffffffff', transaction_merkle_root: 'dead' });
+    const { rpc } = rpcFor({
+      a: { block: fake },
+      b: { blockError: new Error('ECONNRESET') },
+      c: { block: good },
+      d: { block: good },
+    });
+
+    await rpc.getHead();
+    const result = await rpc.getBlock(990);
+
+    expect(result).toBe(good);
+    expect(blockFingerprint(result!)).toBe(blockFingerprint(good));
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'a')).toMatchObject({ failures: 1, coolingDown: true });
+  });
+
+  it('refuses to apply a block when NO witness can testify (SEC-N01 fail closed)', async () => {
+    const good = block();
+    const { rpc } = rpcFor({
+      a: { block: good },
+      b: { blockError: new Error('ECONNRESET') },
+      c: { block: null, head: { head_block_number: 500, time: 't' } }, // still syncing
+    });
+
+    await rpc.getHead();
+    await expect(rpc.getBlock(990)).rejects.toMatchObject({ code: 'QUORUM_UNVERIFIED' });
+    expect(rpc.endpointsSnapshot.find((e) => e.url === 'a')).toMatchObject({ failures: 0 }); // silence ≠ the primary's fault
   });
 
   it('block fingerprints differ when any consensus-relevant field differs', () => {

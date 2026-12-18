@@ -160,3 +160,41 @@ describe('createJsonRpcCaller wire format', () => {
     }
   });
 });
+
+describe('createJsonRpcCaller response bounds (SEC-N04)', () => {
+  it('refuses a stream that blows the 32 MiB byte cap mid-read instead of buffering it', async () => {
+    const chunk = Buffer.alloc(1024 * 1024, 0x61); // 1 MiB, reused for every write
+    const { url, server } = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.on('error', () => undefined); // client cancels the stream mid-flight
+      // Chunked encoding: no content-length, so only the running total can stop it.
+      for (let i = 0; i < 40; i += 1) res.write(chunk);
+      res.end();
+    });
+    try {
+      const caller = createJsonRpcCaller(url, 5_000);
+      const error = await caller.call('condenser_api', 'get_block', [1]).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RpcError);
+      expect((error as RpcError).code).toBe('BAD_RESPONSE');
+      expect((error as RpcError).message).toContain('exceeds');
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('truncates peer-supplied error messages before they can flood logs', async () => {
+    const { url, server } = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: '0', jsonrpc: '2.0', error: { code: 1, message: 'x'.repeat(50_000) } }));
+    });
+    try {
+      const caller = createJsonRpcCaller(url, 1_000);
+      const error = await caller.call('condenser_api', 'get_block', [1]).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RpcError);
+      expect((error as RpcError).message.length).toBeLessThan(600);
+      expect((error as RpcError).message).toContain('(50000 chars)');
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
