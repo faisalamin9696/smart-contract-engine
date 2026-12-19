@@ -1,4 +1,13 @@
 import { ApolloServer, HeaderMap, type HTTPGraphQLRequest } from '@apollo/server';
+// Installed explicitly (identical to Apollo's default): Apollo adds its cacheControl
+// plugin via a dynamic `await import()` in addDefaultPlugins(), which under tsx's CJS
+// transform lands in a different graphql module instance than the schema built by
+// constructSchema(). The dual instance makes isCompositeType() reject every type,
+// the plugin computes max: 0, and lru-cache@11 throws "At least one of max, maxSize,
+// or ttl is required" at server.start() — crashing boot with GRAPHQL_ENABLED=true.
+// A static import keeps schema and predicate in one module graph (Apollo skips its
+// dynamic import when a CacheControl plugin is already present).
+import { ApolloServerPluginCacheControl } from '@apollo/server/plugin/cacheControl';
 import { GraphQLError, GraphQLScalarType, Kind, getNamedType, isListType, isNonNullType, isObjectType, type DocumentNode, type FieldNode, type FragmentDefinitionNode, type GraphQLObjectType, type GraphQLSchema, type SelectionNode, type ValidationContext, type ValueNode } from 'graphql';
 import type { NextFunction, Request, Response } from 'express';
 
@@ -884,6 +893,7 @@ export async function createGraphQL(deps: GraphQLDeps): Promise<GraphQLHandle> {
     includeStacktraceInErrorResponses: false,
     validationRules: [queryCostRule],
     plugins: [
+      ApolloServerPluginCacheControl(),
       {
         async requestDidStart() {
           return {
